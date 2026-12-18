@@ -1,0 +1,349 @@
+#!/usr/local/bin/python3
+"""WebClass の「課題実施状況一覧」から未実施の課題を読み、締切順にまとめて Gmail に送る（GitHub Actions 版）。読むだけ（提出・設定変更・メッセージを開くことはしない）。
+
+  python mailer.py         取得してメールを送る（GitHub Actions から。起こすのは外の GAS）
+  python mailer.py --dry   送らずに件名だけ出す（中身は公開ログに出さない）
+
+学校の URL・ID・パスワード・送り先・外す科目は GitHub の Secrets にだけ置く。このファイルには書かない。
+"""
+import argparse
+import json
+import smtplib
+import subprocess
+import sys
+import traceback
+from datetime import datetime, timedelta, timezone
+from email.header import Header
+from email.mime.text import MIMEText
+from email.utils import formatdate
+from pathlib import Path
+
+import os
+
+def env(name, required=True):
+    v = os.environ.get(name, "").strip()
+    if required and not v:
+        raise SystemExit(f"環境変数 {name} がありません（GitHub の Secrets に登録）")
+    return v
+
+# 学校の URL・アカウント・送り先・外す科目は、公開リポジトリに書かないよう全部 Secrets から読む
+PORTAL_BASE = env("PORTAL_BASE").rstrip("/")          # 例 https://<portal-host>
+LMS_HOST = env("LMS_HOST")                             # 例 <lms-host>（ホスト名だけ）
+IDP_HOST = env("IDP_HOST")                             # 例 <idp-host>（ホスト名だけ）
+CONFIG = {"to": env("MAIL_TO"),
+          "exclude_courses": [x.strip() for x in env("EXCLUDE_COURSES", False).split(",") if x.strip()]}
+STATE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "deadline-mailer"
+PROFILE = STATE / "browser"
+LOG = STATE / "run.log"                                # Actions のログ（公開）には中身を出さない
+PREFIX = env("MAIL_PREFIX", False) or "締切"         # 件名の【】の中（Mac 版と同じ件名にするため Secrets で）
+JST = timezone(timedelta(hours=9))
+
+PORTAL_LOGIN = PORTAL_BASE + "/portal/login/login.php?next="
+PORTAL_HOME = PORTAL_BASE + "/portal/"
+WEBCLASS_SSO = PORTAL_BASE + "/portal/sso/Parm.php?auth_mode=1&group_id="
+PORTAL_HOST = PORTAL_BASE.split("//", 1)[1]
+API = "/webclass/ip_mods.php/plugin/score_summary_table/"
+WEEK = "月火水木金土日"
+
+
+class Fail(Exception):
+    """取得失敗として1行でメールする理由。"""
+
+
+class Transient(Fail):
+    """ネット切れ・大学側のサーバーエラーなど、時間をおけば通る失敗。やり直しの対象。"""
+
+
+def online(host=None):
+    host = host or PORTAL_HOST
+    import socket
+    try:
+        socket.create_connection((host, 443), timeout=10).close()
+        return True
+    except OSError:
+        return False
+
+
+def wait_online(max_wait=900):
+    """スリープ明けやテザリング切れで、ネットが戻るまで最大15分待つ。"""
+    import time
+    end = time.time() + max_wait
+    while not online():
+        if time.time() > end:
+            return False
+        time.sleep(30)
+    return True
+
+
+def check_page(page):
+    """ネットのエラー画面・統合認証サーバーのエラー画面なら Transient にする。"""
+    if page.url.startswith("chrome-error://"):
+        raise Transient("ネットにつながっていなかった（Chrome の接続エラー画面）")
+    body = text_of(page)
+    if "HTTP Status 5" in body or "Unable to do Single Sign On" in body or "Internal Server Error" in body:
+        raise Transient("大学の統合認証サーバーがエラーを返した（HTTP 500。大学側の一時的な不調）")
+
+
+def snapshot(page, why):
+    """止まった画面を後から見られるように残す（URL はパスまで・入力欄の中身は書かない）。"""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(STATE / "last_fail.png"))
+        url = page.url.split("?")[0].split("#")[0]
+        hashpart = page.url.split("#")[1].split("&")[0] if "#" in page.url else ""
+        body = " ".join(text_of(page).split())[:400]
+        log(f"止まった画面（{why}）：{url} #{hashpart}｜{body}")
+    except Exception as e:
+        log(f"止まった画面を残せなかった：{type(e).__name__}")
+
+
+def log(msg):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"{datetime.now(JST):%Y-%m-%d %H:%M:%S} {msg}\n")
+
+
+# ---------- 秘密（Secrets → 環境変数） ----------
+def keychain(service):
+    """Mac 版の keychain() の代わり。(アカウント, パスワード) を環境変数から。"""
+    if service == "school":
+        return env("LOGIN_ID"), env("LOGIN_PASSWORD")
+    return env("GMAIL_ADDRESS"), env("GMAIL_APP_PASSWORD")
+
+
+# ---------- ブラウザ ----------
+def text_of(page):
+    try:
+        return page.inner_text("body", timeout=5000)
+    except Exception:
+        return ""
+
+
+def consent_if_any(page):
+    """学籍番号などの属性送信の同意画面が出ていたら同意して進む（依頼どおり）。出ていなければ何もしない。"""
+    body = text_of(page)
+    if "/consent" not in page.url and not any(w in body for w in ("同意", "送信される情報", "属性", "Consent", "Released Information", "agree")):
+        return False
+    for label in ("同意する", "同意して送信", "同意", "Accept", "承認"):
+        btn = page.locator(f"input[type=submit][value*='{label}'], button:has-text('{label}')")
+        if btn.count():
+            btn.first.click()
+            page.wait_for_load_state("networkidle", timeout=60000)
+            log(f"同意画面で「{label}」を押した")
+            return True
+    return False
+
+
+def login_if_needed(page, headed):
+    try:
+        page.goto(PORTAL_LOGIN, wait_until="networkidle", timeout=90000)
+    except Exception as e:
+        if "ERR_INTERNET_DISCONNECTED" in str(e) or "ERR_NAME_NOT_RESOLVED" in str(e) or "Timeout" in type(e).__name__:
+            raise Transient(f"ポータルを開けなかった（ネット切れ・応答なし：{type(e).__name__}）")
+        raise
+    for _ in range(4):
+        check_page(page)
+        consent_if_any(page)
+        if PORTAL_HOST + "/portal/u" in page.url or LMS_HOST in page.url:
+            return
+        if IDP_HOST not in page.url:
+            page.wait_for_load_state("networkidle", timeout=60000)
+            continue
+        if headed:
+            # 本人が画面でログインする（多要素認証もここで通す）。ポータルに着くまで最大5分待つ
+            print("開いた画面で統合認証にログインしてください（多要素認証もここで）。ポータルが出たら自動で進みます。")
+            page.wait_for_url("**/portal/u*", timeout=300000)
+            return
+        user = page.locator("#idToken1")
+        if not user.count():
+            page.wait_for_timeout(3000)
+            if not page.locator("#idToken1").count():
+                raise Fail("統合認証の画面の形が変わった（ID の欄が見つからない）")
+        account, password = keychain("school")
+        page.fill("#idToken1", account)
+        page.fill("#idToken2", password)
+        password = None
+        page.click("#idToken3_0")   # 「パスワードでログイン」
+        # パスワードのあと、属性送信の同意画面（idp の /saml2/consent/、英語で Accept / Reject）が出ることがある → 同意して進む
+        for _ in range(60):
+            page.wait_for_timeout(1000)
+            if IDP_HOST not in page.url:
+                break
+            if "/consent" in page.url:
+                consent_if_any(page)
+            check_page(page)
+        else:
+            body = text_of(page)
+            snapshot(page, "統合認証の後")
+            if "正しくありません" in body or "失敗" in body:
+                raise Fail("統合認証の ID かパスワードが違うと言われた（Secrets の LOGIN_ID / LOGIN_PASSWORD を登録し直して）")
+            if any(w in body for w in ("認証コード", "ワンタイム", "Authenticator", "多要素", "確認コード", "OTP")):
+                raise Fail("多要素認証を求められた。クラウドでは通せない。Mac 版で --login してから考える")
+            raise Fail("統合認証から先に進めない（画面が想定と違う）")
+        page.wait_for_load_state("networkidle", timeout=60000)
+    if "portal/u" not in page.url and LMS_HOST not in page.url:
+        snapshot(page, "ポータルの前")
+        check_page(page)
+        raise Fail("ポータルに入れなかった（同意画面などで止まった可能性）")
+
+
+def fetch_tasks(headed=False):
+    from playwright.sync_api import sync_playwright
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(str(PROFILE), headless=not headed, locale="ja-JP",
+                                                   timezone_id="Asia/Tokyo")
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            login_if_needed(page, headed)
+            page.goto(WEBCLASS_SSO, wait_until="networkidle", timeout=90000)
+            check_page(page)
+            consent_if_any(page)
+            if LMS_HOST + "/webclass" not in page.url:
+                page.wait_for_url(f"**{LMS_HOST}/webclass/**", timeout=60000)
+            # 「課題実施状況一覧」の画面と同じ JSON を読む（GET だけ）
+            data = page.evaluate("""async (api) => {
+                const get = async (u) => { const r = await fetch(u, {credentials: 'include'});
+                    if (!r.ok) throw new Error(u.split('?')[0].split('/').pop() + ' HTTP ' + r.status); return r.json(); };
+                const courses = await get(api + 'courses');
+                const out = [];
+                for (const c of courses) {
+                    const items = await get(api + 'contents?group_id=' + encodeURIComponent(c.group_id));
+                    for (const x of items) out.push({course: c.group_name, name: x.contents_name, start: x.start_date,
+                        end: x.end_date, done: (x.scores || []).some(s => s.answer_datetime)});
+                }
+                return {courses: courses.length, items: out};
+            }""", API)
+        finally:
+            ctx.close()
+    if not data.get("courses"):
+        raise Fail("課題実施状況一覧に授業が1つも無い（ログインの状態がおかしい可能性）")
+    return data["items"]
+
+
+# ---------- まとめ ----------
+def parse(s):
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST) if s else None
+
+
+def course_name(full):
+    return full.split(" (")[0].split("(")[0].strip()
+
+
+def excluded(full):
+    name = course_name(full)
+    return any(name.startswith(x) or x in name for x in CONFIG["exclude_courses"])
+
+
+def build(items, now):
+    todo, skipped = [], 0
+    for x in items:
+        end = parse(x["end"])
+        if x["done"] or not end or end <= now:
+            continue
+        if excluded(x["course"]):
+            skipped += 1
+            continue
+        todo.append((end, course_name(x["course"]), x["name"].strip(), parse(x["start"])))
+    todo.sort()
+    soon_line = (now + timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)   # 明日の終わりまで
+    soon = [t for t in todo if t[0] < soon_line]
+    later = [t for t in todo if t[0] >= soon_line]
+
+    def line(t):
+        end, course, name, start = t
+        s = f"・{end:%m/%d}({WEEK[end.weekday()]}) {end:%H:%M}　{course}　{name}"
+        if start and start > now:
+            s += f"（受付 {start:%m/%d %H:%M}〜）"
+        return s
+
+    parts = []
+    if soon:
+        parts += ["■ 今日・明日が締切", *map(line, soon), ""]
+    parts += ["■ それ以降" if soon else "■ 締切順", *(map(line, later) if later else ["（なし）"] if soon else ["（未実施の課題はありません）"]), ""]
+    if skipped:
+        parts.append(f"（教職課程の科目 {skipped}件は外しています）")
+    parts += [f"取得：{now:%m/%d %H:%M}", PORTAL_HOME]
+    subject = f"【{PREFIX}】未実施{len(todo)}件" + (f"（今日・明日 {len(soon)}件）" if soon else "")
+    return subject, "\n".join(parts)
+
+
+# ---------- メール ----------
+def send(subject, body):
+    account, app_password = keychain("gmail")
+    app_password = "".join(app_password.split())   # Google が見せる「xxxx xxxx xxxx xxxx」の空白を外す
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = Header(subject, "utf-8")
+    msg["From"] = account
+    msg["To"] = CONFIG["to"]
+    msg["Date"] = formatdate(localtime=True)
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as s:
+            s.ehlo()
+            try:
+                s.login(account, app_password)
+            except smtplib.SMTPAuthenticationError:
+                raise Fail("Gmail にログインできない（Secrets の GMAIL_APP_PASSWORD が違う可能性）")
+            s.sendmail(account, [CONFIG["to"]], msg.as_string())
+    except smtplib.SMTPServerDisconnected as e:
+        raise Fail(f"Gmail との接続が途中で切れた（{e}）")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--login", action="store_true", help="画面ありで開き、自分でログインして状態を保存する")
+    ap.add_argument("--dry", action="store_true", help="メールを送らず中身を出すだけ")
+    args = ap.parse_args()
+    import time
+    try:
+        # ネット切れ・大学側の一時的なエラーは、待ってやり直す（最大3回。間は2分・5分）。
+        # ID・パスワード違いや多要素認証など、待っても直らないものはすぐ失敗にする。
+        waits = [120, 300]
+        for attempt in range(3):
+            if not args.login and not wait_online():
+                raise Transient("15分待ってもネットにつながらなかった（Mac がオフラインかテザリング切れ）")
+            try:
+                items = fetch_tasks(headed=args.login)
+                break
+            except Exception as e:
+                transient = isinstance(e, Transient) or (not isinstance(e, Fail) and any(
+                    w in str(e) for w in ("ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_NETWORK_CHANGED",
+                                          "ERR_CONNECTION", "Timeout")))
+                if not transient or attempt == 2 or args.login:
+                    raise
+                log(f"一時的な失敗（{attempt + 1}回目）：{str(e)[:120]} → {waits[attempt] // 60}分後にやり直す")
+                time.sleep(waits[attempt])
+        now = datetime.now(JST)
+        subject, body = build(items, now)
+    except Exception as e:
+        reason = str(e) if isinstance(e, Fail) else f"想定外のエラー：{type(e).__name__}: {str(e)[:150]}"
+        reason = reason.replace("\n", " ")
+        log("失敗：" + reason)
+        print("失敗：" + reason)
+        if not isinstance(e, Fail):
+            log(traceback.format_exc(limit=3).replace("\n", " | "))
+        if args.dry:
+            print("取得失敗：" + reason)
+            return 1
+        try:
+            wait_online(300)   # ネット切れのまま失敗メールを送ろうとして落ちるのを防ぐ
+            send(f"【{PREFIX}】取得失敗", reason)
+        except Exception as e2:
+            log(f"失敗メールも送れなかった：{type(e2).__name__}: {str(e2)[:150]}")
+        return 1
+    if args.dry:
+        print(subject + f"（本文 {len(body.splitlines())} 行。公開ログなので本文は出さない）")
+        log("dry：" + subject)
+        return 0
+    try:
+        send(subject, body)
+    except Exception as e:
+        log(f"メールを送れなかった：{type(e).__name__}: {str(e)[:150]}")
+        return 1
+    log("送信：" + subject)
+    print("送信しました：" + subject)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

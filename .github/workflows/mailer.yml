@@ -1,0 +1,59 @@
+# 未実施の課題を締切順にメールする。起こすのは外の GAS（8:00 / 13:00 / 20:00 JST に workflow_dispatch）。
+# schedule は Actions だと大きく遅れる・飛ぶので使わない（GAS が正確に起こす）。
+# 公開リポジトリなのでログは誰でも読める → 学校の URL・ID・パスワード・送り先・科目名は全部 Secrets（ログでは *** に伏せられる）。
+name: mailer
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: "送らずに件名だけ出す"
+        type: boolean
+        default: false
+
+concurrency:
+  group: mailer
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # 3.14 だと playwright の greenlet が組めない
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: ブラウザを用意（本体はキャッシュ）
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: ブラウザの部品（失敗しても続ける）
+        run: timeout 180 python -m playwright install-deps chromium || echo "install-deps に失敗（続行）"
+
+      - name: ブラウザ本体
+        run: python -m playwright install chromium
+
+      - name: 取得して送る
+        env:
+          PORTAL_BASE: ${{ secrets.PORTAL_BASE }}
+          LMS_HOST: ${{ secrets.LMS_HOST }}
+          IDP_HOST: ${{ secrets.IDP_HOST }}
+          LOGIN_ID: ${{ secrets.LOGIN_ID }}
+          LOGIN_PASSWORD: ${{ secrets.LOGIN_PASSWORD }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_PREFIX: ${{ secrets.MAIL_PREFIX }}
+          EXCLUDE_COURSES: ${{ secrets.EXCLUDE_COURSES }}
+        run: python mailer.py ${{ inputs.dry && '--dry' || '' }}
