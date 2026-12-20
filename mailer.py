@@ -511,27 +511,31 @@ def build(items, now, classroom=(), cr_error=None):
         note = ""
         if name.endswith("（開いた記録だけあり。未提出）"):
             name, note = name[:-len("（開いた記録だけあり。未提出）")], "　※開いただけで未提出"
-        s = f"{end.month}/{end.day}({WEEK[end.weekday()]}) {end:%H:%M}"
+        out = [f"{end.month}/{end.day}({WEEK[end.weekday()]}) {end:%H:%M}", course, short(course, name)]
+        if note:
+            out.append(note.strip("　"))
         if start and start > now:
-            s += f"　※{start.month}/{start.day} {start:%H:%M}から受付"
-        return f"{s}\n　{course}｜{short(course, name)}{note}"
+            out.append(f"※{start.month}/{start.day} {start:%H:%M}から受付")
+        return "\n".join(out) + "\n"
 
     parts = []
     if soon:
-        parts += ["■ 今日・明日が締切", *map(line, soon), ""]
+        parts += ["■ 今日・明日が締切", "", *map(line, soon)]
     if later:
-        parts += ["■ それ以降" if soon else "■ 締切", *map(line, later), ""]
+        parts += ["■ それ以降" if soon else "■ 締切", "", *map(line, later)]
     if not todo:
-        parts += ["■ 締切", "（未実施の課題はありません）", ""]
+        parts += ["■ 締切", "", "（未実施の課題はありません）", ""]
     if nodue:
-        parts += ["■ 締切の設定が無い未提出", *[x.replace("・", "", 1).replace("　", "｜", 1) for x in nodue], ""]
+        parts += ["■ 締切の設定が無い未提出", ""]
+        for x in nodue:
+            c, n = x.replace("・", "", 1).split("　", 1)
+            parts += [c, n, ""]
     exams = sorted(x for x in EXAMS if x[0] >= now.replace(hour=0, minute=0))
     if exams:
-        parts.append("■ 試験")
+        parts += ["■ 試験", ""]
         for w, course, d, end in exams:
             when = f"{w.month}/{w.day}({WEEK[w.weekday()]})" + (f" {w:%H:%M}〜{end or ''}" if end is not None else "")
-            parts.append(f"{when}\n　{course}" + (f"｜{d}" if d else ""))
-        parts.append("")
+            parts += [when, course, *d.split("・"), ""] if d else [when, course, ""]
     if skipped:
         parts.append(f"（教職の科目 {skipped}件は外しています）")
     if cr_error:
