@@ -545,95 +545,75 @@ def build(items, now, classroom=(), cr_error=None):
     parts += [f"取得：{now:%m/%d %H:%M}", PORTAL_HOME]
     subject = f"【{PREFIX}】未実施{len(todo)}件" + (f"（今日・明日 {len(soon)}件）" if soon else "")
 
-    # ---- HTML 版（スマホの Gmail で見る前提。style はすべて直書き） ----
+    # ---- HTML 版（飾りは控えめ。白地に線、急ぎだけ赤） ----
     global LAST_HTML
     from html import escape as E
-    PALETTE = [("#2563eb", "#e8efff"), ("#0d9488", "#e0f5f2"), ("#c2410c", "#fdeee4"), ("#7c3aed", "#f0e9ff"),
-               ("#be185d", "#fde7f1"), ("#15803d", "#e4f5e9"), ("#a16207", "#fbf3da"), ("#0369a1", "#e2f1fb")]
+    FONT = "-apple-system,'Hiragino Sans','Hiragino Kaku Gothic ProN',sans-serif"
 
-    def tag(course):
-        fg, bg = PALETTE[sum(map(ord, course)) % len(PALETTE)]
-        return (f'<span style="display:inline-block;background:{bg};color:{fg};font-weight:700;font-size:13px;'
-                f'padding:3px 10px;border-radius:999px;">{E(course)}</span>')
-
-    def urgency(d):
+    def left_text(d):
         days = (d.date() - now.date()).days
         if days <= 0:
-            return "#e5484d", "今日まで"
+            return "今日", True
         if days == 1:
-            return "#e5484d", "明日まで"
-        if days <= 3:
-            return "#f76b15", f"あと{days}日"
-        if days <= 7:
-            return "#d99a00", f"あと{days}日"
-        return "#6b7a99", f"あと{days}日"
+            return "明日", True
+        return f"あと{days}日", days <= 3
 
-    def chip(text, fg="#555", bg="#f1f2f4"):
-        return (f'<span style="display:inline-block;background:{bg};color:{fg};font-size:12px;padding:3px 8px;'
-                f'border-radius:6px;margin:6px 6px 0 0;">{E(text)}</span>')
+    def row(d, when, course, title, notes=()):
+        lt, hot = left_text(d)
+        color = "#d93025" if hot else "#888"
+        out = (f'<tr><td style="padding:14px 0;border-bottom:1px solid #eee;">'
+               f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
+               f'<td style="font-size:15px;font-weight:600;color:{"#d93025" if hot else "#222"};">{E(when)}</td>'
+               f'<td align="right" style="font-size:13px;color:{color};white-space:nowrap;">{E(lt)}</td></tr></table>'
+               f'<div style="font-size:13px;color:#888;margin-top:4px;">{E(course)}</div>')
+        if title:
+            out += f'<div style="font-size:15px;color:#222;margin-top:2px;">{E(title)}</div>'
+        for n, warn in notes:
+            out += f'<div style="font-size:13px;color:{"#d93025" if warn else "#888"};margin-top:4px;">{E(n)}</div>'
+        return out + '</td></tr>'
 
-    def card(color, badge, when, course, title, chips=""):
-        return (f'<div style="background:#ffffff;border-radius:14px;border-left:6px solid {color};padding:14px 16px;'
-                f'margin:0 0 12px;box-shadow:0 1px 3px rgba(0,0,0,.08);">'
-                f'<div style="font-size:18px;font-weight:800;color:#111;">{E(when)}'
-                + (f' <span style="display:inline-block;vertical-align:2px;margin-left:6px;background:{color};color:#fff;'
-                   f'font-size:12px;font-weight:700;padding:2px 9px;border-radius:999px;">{E(badge)}</span>' if badge else "")
-                + f'</div><div style="margin-top:8px;">{tag(course)}</div>'
-                + (f'<div style="margin-top:8px;font-size:16px;color:#222;line-height:1.5;">{E(title)}</div>' if title else "")
-                + (f'<div>{chips}</div>' if chips else "") + '</div>')
+    def section(title):
+        return (f'<tr><td style="padding:22px 0 2px;font-size:12px;color:#999;letter-spacing:.08em;'
+                f'border-bottom:1px solid #ddd;">{E(title)}</td></tr>')
 
-    def head(text, sub=""):
-        return (f'<div style="margin:22px 2px 10px;font-size:14px;font-weight:800;color:#444;letter-spacing:.05em;">{E(text)}'
-                + (f'<span style="font-weight:400;color:#888;margin-left:8px;">{E(sub)}</span>' if sub else "") + '</div>')
-
-    def task_card(t):
+    def task_row(t):
         end, course, name, start = t
-        opened = name.endswith("（開いた記録だけあり。未提出）")
-        if opened:
+        notes = []
+        if name.endswith("（開いた記録だけあり。未提出）"):
             name = name[:-len("（開いた記録だけあり。未提出）")]
-        color, badge = urgency(end)
-        chips = ""
-        if opened:
-            chips += chip("開いただけで未提出", "#c62828", "#fdecec")
-        if start and start > now:
-            chips += chip(f"{start.month}/{start.day} {start:%H:%M} から受付")
+            notes.append(("開いただけで、まだ出していない", True))
         if "（フォーム提出なので、出したかは分からない）" in name:
             name = name.replace("（フォーム提出なので、出したかは分からない）", "")
-            chips += chip("フォーム提出：出したかは分からない")
-        when = f"{end.month}/{end.day}({WEEK[end.weekday()]}) {end:%H:%M}"
-        return card(color, badge, when, course, short(course, name), chips)
+            notes.append(("フォーム提出なので、出したかは分からない", False))
+        if start and start > now:
+            notes.append((f"{start.month}/{start.day} {start:%H:%M} から受付", False))
+        when = f"{end.month}/{end.day}（{WEEK[end.weekday()]}）{end:%H:%M}"
+        return row(end, when, course, short(course, name), notes)
 
-    h = ['<div style="background:#f3f4f7;padding:16px 12px;font-family:-apple-system,\'Hiragino Sans\',\'Hiragino Kaku Gothic ProN\',sans-serif;">',
-         f'<div style="font-size:22px;font-weight:900;color:#111;margin:4px 2px 2px;">📚 締切まとめ</div>',
-         f'<div style="font-size:13px;color:#777;margin:0 2px;">未実施 {len(todo)}件'
-         + (f'・<span style="color:#e5484d;font-weight:700;">今日・明日 {len(soon)}件</span>' if soon else "")
-         + f'・{now.month}/{now.day} {now:%H:%M} 時点</div>']
-    if soon:
-        h.append(head("🔥 今日・明日が締切"))
-        h += [task_card(t) for t in soon]
-    if later:
-        h.append(head("📝 それ以降" if soon else "📝 締切"))
-        h += [task_card(t) for t in later]
-    if not todo:
-        h.append(head("📝 締切"))
-        h.append('<div style="color:#666;padding:6px 2px;">未実施の課題はありません 🎉</div>')
+    h = [f'<div style="font-family:{FONT};max-width:560px;margin:0 auto;padding:8px 4px;color:#222;">',
+         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">']
+    if todo:
+        h.append(section("締切"))
+        h += [task_row(t) for t in todo]
+    else:
+        h.append(section("締切"))
+        h.append('<tr><td style="padding:14px 0;color:#888;font-size:14px;">未提出の課題はありません</td></tr>')
+    if exams:
+        h.append(section("試験"))
+        for w, course, d, end in exams:
+            when = f"{w.month}/{w.day}（{WEEK[w.weekday()]}）" + (f"{w:%H:%M}〜{end or ''}" if end is not None else "")
+            h.append(row(w, when, course, "", [(d.replace("・", "　/　"), False)] if d else []))
     if nodue:
-        h.append(head("📎 締切の設定が無い未提出"))
+        h.append(section("締切の設定が無い未提出"))
         for x in nodue:
             c, n = x.replace("・", "", 1).split("　", 1)
-            h.append(card("#9aa0ad", "", "締切なし", c, n))
-    if exams:
-        h.append(head("🎓 試験"))
-        for w, course, d, end in exams:
-            color, badge = urgency(w)
-            when = f"{w.month}/{w.day}({WEEK[w.weekday()]})" + (f" {w:%H:%M}〜{end or ''}" if end is not None else "")
-            chips = "".join(chip(x, "#5b21b6", "#f0e9ff") for x in d.split("・")) if d else ""
-            h.append(card("#8e4ec6", badge, when, course, "", chips))
-    h.append(f'<div style="text-align:center;margin:20px 0 6px;"><a href="{E(PORTAL_HOME)}" style="display:inline-block;'
-             f'background:#111;color:#fff;text-decoration:none;font-weight:700;font-size:14px;padding:11px 22px;'
-             f'border-radius:999px;">ホッピーを開く</a></div>')
-    if foot:
-        h.append('<div style="font-size:12px;color:#999;text-align:center;margin-top:8px;">' + "<br>".join(map(E, foot)) + '</div>')
+            h.append(f'<tr><td style="padding:14px 0;border-bottom:1px solid #eee;">'
+                     f'<div style="font-size:13px;color:#888;">{E(c)}</div>'
+                     f'<div style="font-size:15px;margin-top:2px;">{E(n)}</div></td></tr>')
+    h.append('</table>')
+    h.append(f'<div style="margin-top:22px;font-size:13px;"><a href="{E(PORTAL_HOME)}" style="color:#1a73e8;">ホッピーを開く</a></div>')
+    small = foot + [f"{now.month}/{now.day} {now:%H:%M} 時点"]
+    h.append('<div style="margin-top:10px;font-size:11px;color:#aaa;line-height:1.7;">' + "<br>".join(map(E, small)) + '</div>')
     h.append('</div>')
     LAST_HTML = "".join(h)
     return subject, "\n".join(parts)
