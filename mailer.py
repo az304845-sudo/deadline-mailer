@@ -240,10 +240,32 @@ RE_EXAM = re.compile(r"期末試験|定期試験|期末テスト|最終試験")
 RE_DATEISH = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}/\d{1,2}")
 
 
+def exam_entry(text, now=None):
+    """文や PDF の文字から（日時, 終了時刻, 詳細）を拾う。日付が無ければ None。"""
+    import unicodedata
+    t = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    m = re.search(r"(\d{1,2})月(\d{1,2})日(?:\(.\))?(?:(\d{1,2})(?::|時)(\d{2})?分?)?(?:[-~〜–ー](\d{1,2}:\d{2}))?", t)
+    if not m:
+        return None
+    now = now or datetime.now(JST)
+    y = now.year + (1 if int(m.group(1)) < now.month - 3 else 0)
+    when = datetime(y, int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), int(m.group(4) or 0), tzinfo=JST)
+    detail = []
+    room = re.search(r"教室[:：]([A-Za-z0-9\-]+)", t)
+    if room:
+        detail.append(f"教室 {room.group(1)}")
+    if "オンライン" in t:
+        detail.append("オンライン")
+    if "マークシート" in t:
+        detail.append("マークシート")
+    if "持ち込" in t and "手書き" in t:
+        detail.append("手書きメモ持ち込み可")
+    return when, (m.group(5) if m.group(5) else ("" if m.group(3) else None)), "・".join(detail)
+
+
 def exam_from_material(page, title):
     """資料を開き（資料なので「開始」は見るだけ）、中の PDF から試験の日時・教室を拾って1行にする。見つからなければ None。"""
     import io
-    import unicodedata
     from urllib.parse import unquote, urljoin
     from pypdf import PdfReader
     page.get_by_role("link", name=title, exact=True).first.click()
@@ -267,19 +289,7 @@ def exam_from_material(page, title):
         pdf = unquote(pdf.split("file=", 1)[1].split("&")[0])
     pdf = urljoin(page.url, pdf)
     reader = PdfReader(io.BytesIO(page.request.get(pdf).body()))
-    t = unicodedata.normalize("NFKC", "".join(p.extract_text() or "" for p in reader.pages[:3]))
-    t = re.sub(r"\s+", "", t)
-    m = re.search(r"(\d{1,2})月(\d{1,2})日(?:\((.)\))?(\d{1,2}:\d{2})(?:[-~〜–ー](\d{1,2}:\d{2}))?", t)
-    if not m:
-        return None
-    s = f"{m.group(1)}/{m.group(2)}" + (f"({m.group(3)})" if m.group(3) else "") + f" {m.group(4)}" + (f"〜{m.group(5)}" if m.group(5) else "")
-    room = re.search(r"教室[:：]([A-Za-z0-9\-]+)", t)
-    if room:
-        s += f"　教室 {room.group(1)}"
-    if "持ち込" in t:
-        s += "　持ち込みメモの決まりあり"
-    return f"{s}（資料「{title}」より）"
-
+    return "".join(p.extract_text() or "" for p in reader.pages[:3])
 
 def read_courses(page, items):
     """各授業のトップと「マイレポート」を読む（開くだけ。教材の「開始」は押さない）。
@@ -305,20 +315,25 @@ def read_courses(page, items):
                 for i, l in enumerate(lines):
                     if not RE_EXAM.search(l) or "成績" in l or "例題" in l:
                         continue
+                    e = None
                     if RE_DATEISH.search(l):
-                        s = l[:90]
+                        e = exam_entry(l)
                     elif len(l) <= 40 and i + 1 < len(lines) and lines[i + 1] == "資料":
                         try:
-                            s = exam_from_material(page, l)
-                        except Exception as e:
-                            log(f"試験の資料を読めず：{type(e).__name__}: {str(e)[:80]}")
-                            s = None
+                            pdf_text = exam_from_material(page, l)
+                            e = exam_entry(pdf_text) if pdf_text else None
+                        except Exception as ex:
+                            log(f"試験の資料を読めず：{type(ex).__name__}: {str(ex)[:80]}")
                         page.goto(u, wait_until="networkidle", timeout=60000)
+                    if not e:
+                        continue
+                    same = next((g for g in got if g[0].date() == e[0].date()), None)
+                    if same:          # 同じ日の話は1つにまとめ、詳しいほうを残す
+                        if len(e[2]) > len(same[2]) or (e[1] and not same[1]):
+                            got[got.index(same)] = e
                     else:
-                        s = None
-                    if s and s not in got:
-                        got.append(s)
-                EXAMS.extend((name, s) for s in got[:3])
+                        got.append(e)
+                EXAMS.extend((w, name, d, end) for w, end, d in got)
             if not reports or name not in by_course:
                 continue
             mr = page.evaluate("() => { const a = [...document.querySelectorAll('a')].find(a => /マイレポート/.test(a.innerText)); return a ? a.href : null; }")
@@ -486,23 +501,39 @@ def build(items, now, classroom=(), cr_error=None):
     soon = [t for t in todo if t[0] < soon_line]
     later = [t for t in todo if t[0] >= soon_line]
 
+    def short(course, name):
+        name = re.sub(r"\d{4}年度", "", name)
+        name = re.sub(r"^【[^】]*】", "", name).replace(course, "").strip(" 　_-")
+        return name or "課題"
+
     def line(t):
         end, course, name, start = t
-        s = f"・{end:%m/%d}({WEEK[end.weekday()]}) {end:%H:%M}　{course}　{name}"
+        note = ""
+        if name.endswith("（開いた記録だけあり。未提出）"):
+            name, note = name[:-len("（開いた記録だけあり。未提出）")], "　※開いただけで未提出"
+        s = f"{end.month}/{end.day}({WEEK[end.weekday()]}) {end:%H:%M}"
         if start and start > now:
-            s += f"（受付 {start:%m/%d %H:%M}〜）"
-        return s
+            s += f"　※{start.month}/{start.day} {start:%H:%M}から受付"
+        return f"{s}\n　{course}｜{short(course, name)}{note}"
 
     parts = []
     if soon:
         parts += ["■ 今日・明日が締切", *map(line, soon), ""]
-    parts += ["■ それ以降" if soon else "■ 締切順", *(map(line, later) if later else ["（なし）"] if soon else ["（未実施の課題はありません）"]), ""]
+    if later:
+        parts += ["■ それ以降" if soon else "■ 締切", *map(line, later), ""]
+    if not todo:
+        parts += ["■ 締切", "（未実施の課題はありません）", ""]
     if nodue:
-        parts += ["■ 締切の設定が無い未提出（今学期）", *nodue, ""]
-    if EXAMS:
-        parts += ["■ 試験の予定（授業ページのお知らせ・資料から）", *[f"・{c}　{t}" for c, t in EXAMS], ""]
+        parts += ["■ 締切の設定が無い未提出", *[x.replace("・", "", 1).replace("　", "｜", 1) for x in nodue], ""]
+    exams = sorted(x for x in EXAMS if x[0] >= now.replace(hour=0, minute=0))
+    if exams:
+        parts.append("■ 試験")
+        for w, course, d, end in exams:
+            when = f"{w.month}/{w.day}({WEEK[w.weekday()]})" + (f" {w:%H:%M}〜{end or ''}" if end is not None else "")
+            parts.append(f"{when}\n　{course}" + (f"｜{d}" if d else ""))
+        parts.append("")
     if skipped:
-        parts.append(f"（教職課程の科目 {skipped}件は外しています）")
+        parts.append(f"（教職の科目 {skipped}件は外しています）")
     if cr_error:
         parts.append(f"（Classroom の通知メールは読めなかった：{cr_error}）")
     parts += [f"取得：{now:%m/%d %H:%M}", PORTAL_HOME]
