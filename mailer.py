@@ -248,8 +248,6 @@ def read_courses(page, items):
         try:
             page.goto(u, wait_until="networkidle", timeout=60000)
             name = course_name(page.title().split(" - ")[0])
-            if name not in by_course:
-                continue
             text = page.inner_text("body")
             lines = [l.strip() for l in text.splitlines() if l.strip()]
             # レポートの教材名（教材名の次の行が「レポート…」）
@@ -263,7 +261,7 @@ def read_courses(page, items):
                         if s not in got:
                             got.append(s)
                 EXAMS.extend((name, s) for s in got[:3])
-            if not reports:
+            if not reports or name not in by_course:
                 continue
             mr = page.evaluate("() => { const a = [...document.querySelectorAll('a')].find(a => /マイレポート/.test(a.innerText)); return a ? a.href : null; }")
             if not mr:
