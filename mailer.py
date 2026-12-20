@@ -240,6 +240,47 @@ RE_EXAM = re.compile(r"期末試験|定期試験|期末テスト|最終試験")
 RE_DATEISH = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}/\d{1,2}")
 
 
+def exam_from_material(page, title):
+    """資料を開き（資料なので「開始」は見るだけ）、中の PDF から試験の日時・教室を拾って1行にする。見つからなければ None。"""
+    import io
+    import unicodedata
+    from urllib.parse import unquote, urljoin
+    from pypdf import PdfReader
+    page.get_by_role("link", name=title, exact=True).first.click()
+    page.wait_for_load_state("networkidle", timeout=60000)
+    for fr in page.frames:
+        if fr.evaluate("() => { const b = [...document.querySelectorAll('input,button')].find(e => (e.value || e.innerText || '').trim() === '開始');"
+                       " if (b) { b.click(); return true; } return false; }"):
+            break
+    page.wait_for_timeout(4000)
+    urls = []
+    for fr in page.frames:
+        urls.append(fr.url)
+        try:
+            urls += fr.evaluate("() => [...document.querySelectorAll('a,embed,iframe,object')].map(e => e.href || e.src || e.data || '')")
+        except Exception:
+            pass
+    pdf = next((x for x in urls if ".pdf" in x.lower()), None)
+    if not pdf:
+        return None
+    if "file=" in pdf:
+        pdf = unquote(pdf.split("file=", 1)[1].split("&")[0])
+    pdf = urljoin(page.url, pdf)
+    reader = PdfReader(io.BytesIO(page.request.get(pdf).body()))
+    t = unicodedata.normalize("NFKC", "".join(p.extract_text() or "" for p in reader.pages[:3]))
+    t = re.sub(r"\s+", "", t)
+    m = re.search(r"(\d{1,2})月(\d{1,2})日(?:\((.)\))?(\d{1,2}:\d{2})(?:[-~〜–ー](\d{1,2}:\d{2}))?", t)
+    if not m:
+        return None
+    s = f"{m.group(1)}/{m.group(2)}" + (f"({m.group(3)})" if m.group(3) else "") + f" {m.group(4)}" + (f"〜{m.group(5)}" if m.group(5) else "")
+    room = re.search(r"教室[:：]([A-Za-z0-9\-]+)", t)
+    if room:
+        s += f"　教室 {room.group(1)}"
+    if "持ち込" in t:
+        s += "　持ち込みメモの決まりあり"
+    return f"{s}（資料「{title}」より）"
+
+
 def read_courses(page, items):
     """各授業のトップと「マイレポート」を読む（開くだけ。教材の「開始」は押さない）。
     ・レポートは、開いただけでも「解答あり」の記録が付く。マイレポートに提出日が無ければ未提出に直す
@@ -258,14 +299,25 @@ def read_courses(page, items):
             lines = [l.strip() for l in text.splitlines() if l.strip()]
             # レポートの教材名（教材名の次の行が「レポート…」）
             reports = {lines[i] for i in range(len(lines) - 1) if lines[i + 1].startswith("レポート")}
-            # 試験の予定
+            # 試験の予定。日付の無い資料（「定期試験の日時について」など）は中の PDF から日時・教室を拾う
             if not excluded(name):
                 got = []
-                for l in lines:
-                    if RE_EXAM.search(l) and (RE_DATEISH.search(l) or len(l) <= 40) and "成績" not in l:
+                for i, l in enumerate(lines):
+                    if not RE_EXAM.search(l) or "成績" in l or "例題" in l:
+                        continue
+                    if RE_DATEISH.search(l):
                         s = l[:90]
-                        if s not in got:
-                            got.append(s)
+                    elif len(l) <= 40 and i + 1 < len(lines) and lines[i + 1] == "資料":
+                        try:
+                            s = exam_from_material(page, l)
+                        except Exception as e:
+                            log(f"試験の資料を読めず：{type(e).__name__}: {str(e)[:80]}")
+                            s = None
+                        page.goto(u, wait_until="networkidle", timeout=60000)
+                    else:
+                        s = None
+                    if s and s not in got:
+                        got.append(s)
                 EXAMS.extend((name, s) for s in got[:3])
             if not reports or name not in by_course:
                 continue
