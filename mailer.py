@@ -211,15 +211,74 @@ def fetch_tasks(headed=False):
                 for (const c of courses) {
                     const items = await get(api + 'contents?group_id=' + encodeURIComponent(c.group_id));
                     for (const x of items) out.push({course: c.group_name, name: x.contents_name, start: x.start_date,
-                        end: x.end_date, done: (x.scores || []).some(s => s.answer_datetime)});
+                        end: x.end_date, created: x.created_at,
+                        done: (x.scores || []).some(s => s.answer_datetime)});
                 }
                 return {courses: courses.length, items: out};
             }""", API)
+            if data.get("courses"):
+                try:
+                    read_courses(page, data["items"])
+                except Exception as e:      # 授業ページが読めなくても、今までどおりの判定で送る
+                    log(f"授業ページを読めなかった：{type(e).__name__}: {str(e)[:120]}")
         finally:
             ctx.close()
     if not data.get("courses"):
         raise Fail("課題実施状況一覧に授業が1つも無い（ログインの状態がおかしい可能性）")
     return data["items"]
+
+
+# 授業ページから拾った「試験の予定」（科目, 文）。build で末尾に出す
+EXAMS = []
+RE_EXAM = re.compile(r"期末試験|定期試験|期末テスト|最終試験")
+RE_DATEISH = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}/\d{1,2}")
+
+
+def read_courses(page, items):
+    """各授業のトップと「マイレポート」を読む（開くだけ。教材の「開始」は押さない）。
+    ・レポートは、開いただけでも「解答あり」の記録が付く。マイレポートに提出日が無ければ未提出に直す
+    ・お知らせ・資料に期末試験／定期試験の話があれば EXAMS に入れる"""
+    top = page.url
+    links = page.evaluate("() => [...new Set([...document.querySelectorAll('a')]"
+                          ".filter(a => /course\\.php\\//.test(a.href)).map(a => a.href))]")
+    by_course = {}
+    for x in items:
+        by_course.setdefault(course_name(x["course"]), []).append(x)
+    for u in links[:40]:
+        try:
+            page.goto(u, wait_until="networkidle", timeout=60000)
+            name = course_name(page.title().split(" - ")[0])
+            if name not in by_course:
+                continue
+            text = page.inner_text("body")
+            lines = [l.strip() for l in text.splitlines() if l.strip()]
+            # レポートの教材名（教材名の次の行が「レポート…」）
+            reports = {lines[i] for i in range(len(lines) - 1) if lines[i + 1].startswith("レポート")}
+            # 試験の予定
+            if not excluded(name):
+                got = []
+                for l in lines:
+                    if RE_EXAM.search(l) and (RE_DATEISH.search(l) or len(l) <= 40) and "成績" not in l:
+                        s = l[:90]
+                        if s not in got:
+                            got.append(s)
+                EXAMS.extend((name, s) for s in got[:3])
+            if not reports:
+                continue
+            mr = page.evaluate("() => { const a = [...document.querySelectorAll('a')].find(a => /マイレポート/.test(a.innerText)); return a ? a.href : null; }")
+            if not mr:
+                continue
+            page.goto(mr, wait_until="networkidle", timeout=60000)
+            submitted = set(page.evaluate("""() => [...document.querySelectorAll('tr')]
+                .filter(r => /\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(r.innerText))
+                .map(r => (r.querySelector('td') || r).innerText.trim())"""))
+            for x in by_course[name]:
+                if x["done"] and x["name"].strip() in reports and x["name"].strip() not in submitted:
+                    x["done"] = False
+                    x["opened_only"] = True
+        except Exception as e:
+            log(f"授業ページ 1件読めず：{type(e).__name__}: {str(e)[:100]}")
+    page.goto(top, wait_until="networkidle", timeout=60000)
 
 
 # ---------- Google Classroom（個人 Gmail に届く通知メールを読む。Google には新しくログインしない） ----------
@@ -345,15 +404,24 @@ def excluded(full):
 
 
 def build(items, now, classroom=(), cr_error=None):
-    todo, skipped = [], 0
+    todo, skipped, nodue = [], 0, []
     for x in items:
         end = parse(x["end"])
-        if x["done"] or not end or end <= now:
+        if x["done"]:
+            continue
+        if not end:
+            # 締切の設定が無い未提出。今学期（作られて150日以内）の分だけ別に出す
+            made = parse(x.get("created") or x.get("start"))
+            if made and made > now - timedelta(days=150) and not excluded(x["course"]):
+                nodue.append(f"・{course_name(x['course'])}　{x['name'].strip()}")
+            continue
+        if end <= now:
             continue
         if excluded(x["course"]):
             skipped += 1
             continue
-        todo.append((end, course_name(x["course"]), x["name"].strip(), parse(x["start"])))
+        name = x["name"].strip() + ("（開いた記録だけあり。未提出）" if x.get("opened_only") else "")
+        todo.append((end, course_name(x["course"]), name, parse(x["start"])))
     for t in classroom:
         if t[0] > now and not excluded(t[1]):
             todo.append(t)
@@ -373,6 +441,10 @@ def build(items, now, classroom=(), cr_error=None):
     if soon:
         parts += ["■ 今日・明日が締切", *map(line, soon), ""]
     parts += ["■ それ以降" if soon else "■ 締切順", *(map(line, later) if later else ["（なし）"] if soon else ["（未実施の課題はありません）"]), ""]
+    if nodue:
+        parts += ["■ 締切の設定が無い未提出（今学期）", *nodue, ""]
+    if EXAMS:
+        parts += ["■ 試験の予定（授業ページのお知らせ・資料から）", *[f"・{c}　{t}" for c, t in EXAMS], ""]
     if skipped:
         parts.append(f"（教職課程の科目 {skipped}件は外しています）")
     if cr_error:
