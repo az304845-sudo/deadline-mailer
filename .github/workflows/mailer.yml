@@ -56,4 +56,5 @@ jobs:
           MAIL_TO: ${{ secrets.MAIL_TO }}
           MAIL_PREFIX: ${{ secrets.MAIL_PREFIX }}
           EXCLUDE_COURSES: ${{ secrets.EXCLUDE_COURSES }}
+          IGNORE_TASKS: ${{ secrets.IGNORE_TASKS }}
         run: python mailer.py ${{ inputs.dry && '--dry' || '' }}

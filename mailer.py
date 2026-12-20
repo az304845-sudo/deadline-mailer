@@ -36,7 +36,13 @@ CONFIG = {"to": env("MAIL_TO"),
 STATE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "deadline-mailer"
 PROFILE = STATE / "browser"
 LOG = STATE / "run.log"                                # Actions のログ（公開）には中身を出さない
-PREFIX = env("MAIL_PREFIX", False) or "締切"         # 件名の【】の中（Mac 版と同じ件名にするため Secrets で）
+PREFIX = env("MAIL_PREFIX", False) or "締切"
+# 出さない課題（Secrets の IGNORE_TASKS に「科目|課題名」をカンマ区切り。どちらも部分一致）
+IGNORE = [tuple(x.split("|", 1)) for x in (env("IGNORE_TASKS", False) or "").split(",") if "|" in x]
+
+
+def ignored(course, name):
+    return any(c.strip() in course and n.strip() in name for c, n in IGNORE)         # 件名の【】の中（Mac 版と同じ件名にするため Secrets で）
 JST = timezone(timedelta(hours=9))
 
 PORTAL_LOGIN = PORTAL_BASE + "/portal/login/login.php?next="
@@ -405,7 +411,7 @@ def build(items, now, classroom=(), cr_error=None):
     todo, skipped, nodue = [], 0, []
     for x in items:
         end = parse(x["end"])
-        if x["done"]:
+        if x["done"] or ignored(x["course"], x["name"]):
             continue
         if not end:
             # 締切の設定が無い未提出。今学期（作られて150日以内）の分だけ別に出す
